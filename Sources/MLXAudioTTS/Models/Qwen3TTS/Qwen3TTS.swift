@@ -50,6 +50,13 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
     /// changes the timing (extra syncs), so it is off by default.
     public var stepProfiler: ((Qwen3TTSStepProfile) -> Void)?
 
+    /// Top-k applied when sampling codebooks 2…16 in the code-predictor
+    /// sub-loop (Vokomi phase 4). The first codebook always uses `topK`.
+    /// nil = same as `topK`; 0 = no top-k filtering for the sub-codebooks,
+    /// which removes an argPartition + scatter per sub-step (the sub-loop is
+    /// ~half of every generation step).
+    public var codebookTopK: Int?
+
     public var defaultGenerationParameters: GenerateParameters {
         GenerateParameters(
             maxTokens: 4096,
@@ -487,7 +494,7 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
                     codeLogits,
                     temperature: temperature,
                     topP: topP,
-                    topK: topK,
+                    topK: codebookTopK ?? topK,
                     minP: minP
                 )
                 codeTokens.append(nextCode)
