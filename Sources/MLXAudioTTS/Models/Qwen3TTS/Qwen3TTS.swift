@@ -27,6 +27,12 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
 
     public var sampleRate: Int { config.sampleRate }
 
+    /// Multiplier applied to the text token count when the generation loop caps
+    /// the number of codec tokens: `min(maxTokens, max(75, textTokens * tokensPerTextToken))`.
+    /// The upstream default is 6. Raise it for slow or expressive speech that
+    /// needs more codec frames per text token.
+    public var tokensPerTextToken: Int = 6
+
     public var defaultGenerationParameters: GenerateParameters {
         GenerateParameters(
             maxTokens: 4096,
@@ -377,7 +383,7 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
 
         // Cap max tokens based on text length
         let targetTokenCount = tokenizer.encode(text: text).count
-        let effectiveMaxTokens = min(maxTokens, max(75, targetTokenCount * 6))
+        let effectiveMaxTokens = min(maxTokens, max(75, targetTokenCount * max(1, tokensPerTextToken)))
 
         // Initialize cache and timing
         let startTime = Date()
