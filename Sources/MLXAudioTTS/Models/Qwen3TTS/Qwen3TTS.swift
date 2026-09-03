@@ -33,6 +33,13 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
     /// needs more codec frames per text token.
     public var tokensPerTextToken: Int = 6
 
+    /// Optional per-generation profile (Vokomi phase 4). When set, the
+    /// generation loop forces an eval after each phase so the wall time can be
+    /// attributed: talker forward + first-codebook sample, the code-predictor
+    /// sub-loop, the next-input embedding + sync, and codec decoding. Profiling
+    /// changes the timing (extra syncs), so it is off by default.
+    public var stepProfiler: ((Qwen3TTSStepProfile) -> Void)?
+
     public var defaultGenerationParameters: GenerateParameters {
         GenerateParameters(
             maxTokens: 4096,
@@ -415,8 +422,18 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
             }
         }
 
+        let profiling = stepProfiler != nil
+        var profile = Qwen3TTSStepProfile()
+        var phaseStart = Date()
+        func lap(_ keyPath: WritableKeyPath<Qwen3TTSStepProfile, Double>) {
+            let now = Date()
+            profile[keyPath: keyPath] += now.timeIntervalSince(phaseStart)
+            phaseStart = now
+        }
+
         for step in 0 ..< effectiveMaxTokens {
             try Task.checkCancellation()
+            if profiling { phaseStart = Date() }
             // Forward pass through talker
             let (logits, hidden) = talker(inputEmbeds, cache: cache)
 
@@ -435,6 +452,7 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
 
             // Defer sync to the eval boundary with inputEmbeds.
             let isEOS = nextToken .== eosTokenArray
+            if profiling { eval(nextToken); lap(\.talkerSeconds) }
 
             // Generate remaining codebook tokens with code predictor
             var codeTokens = [nextToken]
@@ -467,6 +485,7 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
             }
 
             let allCodes = concatenated(codeTokens, axis: 1) // [1, num_code_groups]
+            if profiling { eval(allCodes); lap(\.predictorSeconds) }
 
             // Prepare next input
             let textEmbed: MLXArray
@@ -487,6 +506,7 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
             eval(inputEmbeds, isEOS)
 
             let tokenId = Int(nextToken[0, 0].item(Int32.self))
+            if profiling { lap(\.embedAndSyncSeconds); profile.steps += 1 }
             onToken?(tokenId)
             if isEOS.item(Bool.self) {
                 break
@@ -507,13 +527,16 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
 
                     decodedTokens = generatedCodes.count
                     onAudioChunk(audioChunk)
+                    if profiling { lap(\.decodeSeconds); profile.decodeCalls += 1 }
                 }
             }
 
             if step > 0, step % 50 == 0 {
                 Memory.clearCache()
+                if profiling { lap(\.cacheClearSeconds) }
             }
         }
+        if profiling { profile.totalSeconds = Date().timeIntervalSince(startTime); stepProfiler?(profile) }
 
         try Task.checkCancellation()
 
@@ -1374,4 +1397,17 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
         let jsonData = try JSONSerialization.data(withJSONObject: tokenizerJson, options: [.sortedKeys])
         try jsonData.write(to: outputPath)
     }
+}
+
+/// Wall time per phase of one generation (see `Qwen3TTSModel.stepProfiler`).
+public struct Qwen3TTSStepProfile: Sendable {
+    public var steps: Int = 0
+    public var decodeCalls: Int = 0
+    public var talkerSeconds: Double = 0
+    public var predictorSeconds: Double = 0
+    public var embedAndSyncSeconds: Double = 0
+    public var decodeSeconds: Double = 0
+    public var cacheClearSeconds: Double = 0
+    public var totalSeconds: Double = 0
+    public init() {}
 }
