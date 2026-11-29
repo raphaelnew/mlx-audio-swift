@@ -57,6 +57,19 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
     /// ~half of every generation step).
     public var codebookTopK: Int?
 
+    /// Runs the code-predictor sub-loop as one MLX-compiled function (Vokomi).
+    /// The loop builds 15 sequential predictor passes per codec frame; in
+    /// eager mode every pass costs a Swift graph build and many small kernel
+    /// launches. The compiled function is traced once per sampler setting and
+    /// then replayed. It uses the random state in the same order as the eager
+    /// loop, so a seeded generation samples the same codes in both modes up to
+    /// floating-point differences of the fused kernels. Set to false for the
+    /// eager loop.
+    public var compileCodePredictor: Bool = true
+
+    private let compiledCodePredictorLock = NSLock()
+    private var compiledCodePredictor: (sampling: CodePredictorSampling, function: ([MLXArray]) -> [MLXArray])?
+
     /// How the CustomVoice / VoiceDesign prompt feeds the text (Vokomi).
     /// `.interleaved` (the default here) prefills the first text token and
     /// feeds one more text token with each generated codec frame, the layout
@@ -434,6 +447,12 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
         var inputEmbeds = inputEmbedsInit
         let eosTokenArray = MLXArray([Int32(eosTokenId)]).reshaped(1, 1)
         let codeCache = talker.codePredictor.makeCache()
+        let compiledLoop: (([MLXArray]) -> [MLXArray])? = compileCodePredictor
+            ? compiledCodePredictorLoop(
+                numCodeGroups: talkerConfig.numCodeGroups,
+                sampling: CodePredictorSampling(
+                    temperature: temperature, topP: topP, topK: codebookTopK ?? topK, minP: minP))
+            : nil
 
         if onAudioChunk != nil {
             speechTokenizer.decoder.resetStreamingState()
@@ -480,36 +499,50 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
             if profiling { eval(nextToken); lap(\.talkerSeconds) }
 
             // Generate remaining codebook tokens with code predictor
-            var codeTokens = [nextToken]
             let codeHidden = hidden[0..., (-1)..., 0...]
-            for layerCache in codeCache {
-                _ = layerCache.trim(layerCache.offset)
-            }
-
-            for codeIdx in 0 ..< talkerConfig.numCodeGroups - 1 {
-                let codeInput: MLXArray
-                if codeIdx == 0 {
-                    let code0Embed = talker.getInputEmbeddings()(nextToken)
-                    codeInput = concatenated([codeHidden, code0Embed], axis: 1)
-                } else {
-                    codeInput = talker.codePredictor.codecEmbedding[codeIdx - 1](codeTokens.last!)
+            let code0Embed = talker.getInputEmbeddings()(nextToken)
+            let allCodes: MLXArray // [1, num_code_groups]
+            var codecEmbed: MLXArray // sum of all code embeddings for the next step
+            if let compiledLoop {
+                // One compiled call: 15 predictor passes, their samples and the
+                // embedding sum (see `compiledCodePredictorLoop`).
+                let out = compiledLoop([concatenated([codeHidden, code0Embed], axis: 1), code0Embed])
+                allCodes = concatenated([nextToken, out[0]], axis: 1)
+                codecEmbed = out[1]
+            } else {
+                var codeTokens = [nextToken]
+                for layerCache in codeCache {
+                    _ = layerCache.trim(layerCache.offset)
                 }
 
-                let (codeLogits, _, _) = talker.codePredictor(
-                    codeInput, cache: codeCache, generationStep: codeIdx
-                )
+                for codeIdx in 0 ..< talkerConfig.numCodeGroups - 1 {
+                    let codeInput: MLXArray
+                    if codeIdx == 0 {
+                        codeInput = concatenated([codeHidden, code0Embed], axis: 1)
+                    } else {
+                        codeInput = talker.codePredictor.codecEmbedding[codeIdx - 1](codeTokens.last!)
+                    }
 
-                let nextCode = sampleToken(
-                    codeLogits,
-                    temperature: temperature,
-                    topP: topP,
-                    topK: codebookTopK ?? topK,
-                    minP: minP
-                )
-                codeTokens.append(nextCode)
+                    let (codeLogits, _, _) = talker.codePredictor(
+                        codeInput, cache: codeCache, generationStep: codeIdx
+                    )
+
+                    let nextCode = sampleToken(
+                        codeLogits,
+                        temperature: temperature,
+                        topP: topP,
+                        topK: codebookTopK ?? topK,
+                        minP: minP
+                    )
+                    codeTokens.append(nextCode)
+                }
+
+                allCodes = concatenated(codeTokens, axis: 1)
+                codecEmbed = code0Embed
+                for (i, code) in codeTokens.dropFirst().enumerated() {
+                    codecEmbed = codecEmbed + talker.codePredictor.codecEmbedding[i](code)
+                }
             }
-
-            let allCodes = concatenated(codeTokens, axis: 1) // [1, num_code_groups]
             if profiling { eval(allCodes); lap(\.predictorSeconds) }
 
             // Prepare next input
@@ -521,11 +554,6 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
                 textEmbed = ttsPadEmbed
             }
 
-            // Sum all code embeddings for next step
-            var codecEmbed = talker.getInputEmbeddings()(nextToken)
-            for (i, code) in codeTokens.dropFirst().enumerated() {
-                codecEmbed = codecEmbed + talker.codePredictor.codecEmbedding[i](code)
-            }
 
             inputEmbeds = textEmbed + codecEmbed
             eval(inputEmbeds, isEOS)
@@ -1065,6 +1093,67 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
             )
             return (inputEmbeds, trailingTextHidden, ttsPadEmbed)
         }
+    }
+
+    // MARK: - Compiled code-predictor sub-loop
+
+    /// The sampler settings that a compiled sub-loop bakes in.
+    struct CodePredictorSampling: Equatable {
+        let temperature: Float
+        let topP: Float
+        let topK: Int
+        let minP: Float
+    }
+
+    /// The code-predictor sub-loop as one compiled function.
+    ///
+    /// Inputs: `[codeInput [1, 2, H], code0Embed [1, 1, H]]`, where `codeInput`
+    /// is the talker's last hidden state followed by the embedding of the first
+    /// codebook token. Outputs: `[codes [1, numCodeGroups - 1], codecEmbed [1, 1, H]]`,
+    /// the sampled codebooks 2…N and the sum of all N code embeddings (the
+    /// codec half of the next talker input).
+    ///
+    /// The eager loop empties the predictor's KV cache at every frame, so the
+    /// sub-loop depends only on its inputs. The cache therefore lives inside the
+    /// traced function and no cache state crosses the call. The module weights
+    /// and the global random state are compile inputs; the random state is
+    /// also an output, so each call draws fresh samples.
+    func compiledCodePredictorLoop(
+        numCodeGroups: Int,
+        sampling: CodePredictorSampling
+    ) -> ([MLXArray]) -> [MLXArray] {
+        compiledCodePredictorLock.lock()
+        defer { compiledCodePredictorLock.unlock() }
+        if let cached = compiledCodePredictor, cached.sampling == sampling {
+            return cached.function
+        }
+        let predictor = talker.codePredictor
+        let function = MLX.compile(
+            inputs: [predictor, MLXRandom.globalState],
+            outputs: [MLXRandom.globalState]
+        ) { [unowned self] arrays in
+            let cache = predictor.makeCache()
+            var codeInput = arrays[0]
+            var codecEmbed = arrays[1]
+            var codes = [MLXArray]()
+            for codeIdx in 0 ..< numCodeGroups - 1 {
+                let (codeLogits, _, _) = predictor(codeInput, cache: cache, generationStep: codeIdx)
+                let nextCode = self.sampleToken(
+                    codeLogits,
+                    temperature: sampling.temperature,
+                    topP: sampling.topP,
+                    topK: sampling.topK,
+                    minP: sampling.minP
+                )
+                codes.append(nextCode)
+                let embed = predictor.codecEmbedding[codeIdx](nextCode)
+                codecEmbed = codecEmbed + embed
+                codeInput = embed
+            }
+            return [concatenated(codes, axis: 1), codecEmbed]
+        }
+        compiledCodePredictor = (sampling, function)
+        return function
     }
 
     // MARK: - Token sampling
