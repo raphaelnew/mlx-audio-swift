@@ -939,6 +939,8 @@ struct Qwen3TTSTests {
         )
         defer { cleanupTemporaryArtifactDirectory(fixture.tokenizerDirectory) }
         let model = fixture.model
+        // The fork's default is `.interleaved`; this test covers the upstream layout.
+        model.promptLayout = .prefilled
         let tokenizer = try #require(model.tokenizer)
         // Project the reference token table in a batch, as the production path
         // does, to avoid Metal GEMM/GEMV rounding differences for single tokens.

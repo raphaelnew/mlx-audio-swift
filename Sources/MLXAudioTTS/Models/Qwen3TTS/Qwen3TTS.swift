@@ -57,6 +57,15 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
     /// ~half of every generation step).
     public var codebookTopK: Int?
 
+    /// How the CustomVoice / VoiceDesign prompt feeds the text (Vokomi).
+    /// `.interleaved` (the default here) prefills the first text token and
+    /// feeds one more text token with each generated codec frame, the layout
+    /// this package used before #290. `.prefilled` is the upstream layout of
+    /// #290: all text is prefilled before the first codec frame. The two
+    /// layouts give different audio; the default keeps Vokomi's voices as
+    /// they were measured.
+    public var promptLayout: Qwen3TTSPromptLayout = .interleaved
+
     public var defaultGenerationParameters: GenerateParameters {
         GenerateParameters(
             maxTokens: 4096,
@@ -1031,16 +1040,31 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
             concatenated([roleEmbed, combinedEmbed], axis: 1)
         }
 
-        // Pair all text and EOS with codec_pad, then start audio with tts_pad + codec_bos.
-        let textAll = concatenated(
-            [textEmbed[0..., 3 ..< (textEmbed.dim(1) - 5), 0...], ttsEosEmbed],
-            axis: 1
-        )
-        let textWithCodecPad = textAll + codecEmbedSuffix[0..., 0 ..< 1, 0...]
-        let bosStep = ttsPadEmbed + codecEmbedSuffix[0..., 1 ..< 2, 0...]
-        inputEmbeds = concatenated([inputEmbeds, textWithCodecPad, bosStep], axis: 1)
+        switch promptLayout {
+        case .prefilled:
+            // Pair all text and EOS with codec_pad, then start audio with tts_pad + codec_bos.
+            let textAll = concatenated(
+                [textEmbed[0..., 3 ..< (textEmbed.dim(1) - 5), 0...], ttsEosEmbed],
+                axis: 1
+            )
+            let textWithCodecPad = textAll + codecEmbedSuffix[0..., 0 ..< 1, 0...]
+            let bosStep = ttsPadEmbed + codecEmbedSuffix[0..., 1 ..< 2, 0...]
+            inputEmbeds = concatenated([inputEmbeds, textWithCodecPad, bosStep], axis: 1)
 
-        return (inputEmbeds, ttsPadEmbed, ttsPadEmbed)
+            return (inputEmbeds, ttsPadEmbed, ttsPadEmbed)
+
+        case .interleaved:
+            // First text token (index 3) + the last codec embed (codec_bos).
+            let firstTextEmbed = textEmbed[0..., 3 ..< 4, 0...] + codecEmbed[0..., (-1)..., 0...]
+            inputEmbeds = concatenated([inputEmbeds, firstTextEmbed], axis: 1)
+
+            // Trailing text (tokens 4 to -5, plus EOS): one per generation step.
+            let trailingTextHidden = concatenated(
+                [textEmbed[0..., 4 ..< (textEmbed.dim(1) - 5), 0...], ttsEosEmbed],
+                axis: 1
+            )
+            return (inputEmbeds, trailingTextHidden, ttsPadEmbed)
+        }
     }
 
     // MARK: - Token sampling
@@ -1426,4 +1450,12 @@ public struct Qwen3TTSStepProfile: Sendable {
     public var cacheClearSeconds: Double = 0
     public var totalSeconds: Double = 0
     public init() {}
+}
+
+/// The text layout of the CustomVoice / VoiceDesign prompt (see `Qwen3TTSModel.promptLayout`).
+public enum Qwen3TTSPromptLayout: Sendable {
+    /// First text token in the prompt, then one text token per codec frame.
+    case interleaved
+    /// All text in the prompt, then codec frames over `tts_pad` (upstream #290).
+    case prefilled
 }
